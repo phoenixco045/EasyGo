@@ -51,7 +51,7 @@ create table public.vehicles (
   instant_booking boolean not null default false,
   delivery_available boolean not null default false,
   delivery_fee numeric(12,2) not null default 0 check (delivery_fee >= 0),
-  public_location geography(point,4326),
+  public_location extensions.geography(point,4326),
   location_label text,
   description text,
   approval_status text not null default 'pending' check (approval_status in ('pending','approved','rejected','suspended')),
@@ -161,7 +161,17 @@ create policy "Owners manage own verification files" on public.owner_verificatio
 create policy "Owners submit verification files" on public.owner_verifications for insert to authenticated with check (owner_id = (select auth.uid()));
 create policy "Approved vehicles are public" on public.vehicles for select to anon, authenticated using (approval_status='approved' and is_active or owner_id=(select auth.uid()));
 create policy "Owners create vehicles" on public.vehicles for insert to authenticated with check (owner_id=(select auth.uid()));
-create policy "Owners update own vehicles" on public.vehicles for update to authenticated using (owner_id=(select auth.uid())) with check (owner_id=(select auth.uid()));
+create or replace function public.guard_vehicle_owner_updates() returns trigger language plpgsql security invoker set search_path = '' as $
+begin
+  if (select auth.uid()) is not null and old.owner_id = (select auth.uid()) then
+    if new.owner_id is distinct from old.owner_id or new.approval_status is distinct from old.approval_status then
+      raise exception 'Vehicle ownership and approval status can only be changed by platform administration';
+    end if;
+  end if;
+  return new;
+end; $;
+create trigger guard_vehicle_owner_updates before update on public.vehicles for each row execute function public.guard_vehicle_owner_updates();
+create policy "Owners update own vehicle details" on public.vehicles for update to authenticated using (owner_id=(select auth.uid())) with check (owner_id=(select auth.uid()));
 create policy "Owners delete own pending vehicles" on public.vehicles for delete to authenticated using (owner_id=(select auth.uid()) and approval_status='pending');
 create policy "Vehicle images visible for public listings or owner" on public.vehicle_images for select to anon, authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and ((v.approval_status='approved' and v.is_active) or v.owner_id=(select auth.uid()))));
 create policy "Owners manage images for own vehicles" on public.vehicle_images for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
@@ -169,7 +179,6 @@ create policy "Vehicle availability visible to all" on public.vehicle_unavailabi
 create policy "Owners manage own vehicle availability" on public.vehicle_unavailability for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
 create policy "Customers create bookings for approved vehicles" on public.bookings for insert to authenticated with check (customer_id=(select auth.uid()) and exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=owner_id and v.approval_status='approved' and v.is_active));
 create policy "Booking parties can view bookings" on public.bookings for select to authenticated using (customer_id=(select auth.uid()) or owner_id=(select auth.uid()));
-create policy "Booking parties can update bookings" on public.bookings for update to authenticated using (customer_id=(select auth.uid()) or owner_id=(select auth.uid())) with check (customer_id=(select auth.uid()) or owner_id=(select auth.uid()));
 create policy "Booking parties can view payments" on public.payments for select to authenticated using (exists(select 1 from public.bookings b where b.id=booking_id and (b.customer_id=(select auth.uid()) or b.owner_id=(select auth.uid()))));
 create policy "Customers can view reviews" on public.reviews for select to anon, authenticated using (true);
 create policy "Customers review own completed bookings" on public.reviews for insert to authenticated with check (reviewer_id=(select auth.uid()) and exists(select 1 from public.bookings b where b.id=booking_id and b.customer_id=(select auth.uid()) and b.vehicle_id=vehicle_id and b.status='completed'));
