@@ -2,10 +2,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { SiteHeader } from "@/components/site-header";
-import { ArrowRight, ArrowUpRight, BadgeCheck, BusFront, CalendarDays, CarFront, Check, Clock3, Compass, Fuel, Heart, MapPin, Menu, Search, ShieldCheck, SlidersHorizontal, Sparkles, Users, Van, X } from "lucide-react";
+import { ArrowRight, ArrowUpRight, BadgeCheck, BusFront, CalendarDays, CarFront, Check, Clock3, Compass, Fuel, Heart, MapPin, Menu, Search, ShieldCheck, SlidersHorizontal, Sparkles, Users, CarFront, X } from "lucide-react";
 type Category = "All vehicles" | "Cars" | "SUVs" | "Vans" | "Buses";
 type Vehicle = { id:string; name:string; type:Exclude<Category,"All vehicles">; image:string; seats:number; transmission:string; fuel:string; price:number; location:string; tag?:string; rating:string };
-const categories:{name:Category;icon:typeof CarFront;hint:string}[]=[{name:"All vehicles",icon:Compass,hint:"Browse all"},{name:"Cars",icon:CarFront,hint:"City & everyday"},{name:"SUVs",icon:Compass,hint:"Space & comfort"},{name:"Vans",icon:Van,hint:"Family & groups"},{name:"Buses",icon:BusFront,hint:"Group journeys"}];
+const categories:{name:Category;icon:typeof CarFront;hint:string}[]=[{name:"All vehicles",icon:Compass,hint:"Browse all"},{name:"Cars",icon:CarFront,hint:"City & everyday"},{name:"SUVs",icon:Compass,hint:"Space & comfort"},{name:"Vans",icon:CarFront,hint:"Family & groups"},{name:"Buses",icon:BusFront,hint:"Group journeys"}];
 const money=(n:number)=>"Rs. "+n.toLocaleString("en-LK");
 export default function Home(){
 const [liveVehicles,setLiveVehicles]=useState<Vehicle[]>([]),[availableIds,setAvailableIds]=useState<string[]|null>(null),[searching,setSearching]=useState(false),[searchError,setSearchError]=useState("");
