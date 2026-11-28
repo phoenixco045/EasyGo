@@ -129,7 +129,7 @@ create table public.reviews (
 create or replace function public.handle_new_user() returns trigger language plpgsql security definer set search_path = '' as $$
 begin
   insert into public.profiles(id, full_name) values (new.id, nullif(new.raw_user_meta_data->>'full_name','')) on conflict (id) do nothing;
-  insert into public.user_roles(user_id, role) values (new.id, 'customer') on conflict do nothing;
+  insert into public.user_roles(user_id, role) values (new.id, case when new.raw_user_meta_data->>'requested_role' = 'owner' then 'owner'::public.app_role else 'customer'::public.app_role end) on conflict do nothing;
   return new;
 end; $$;
 create trigger on_auth_user_created after insert on auth.users for each row execute procedure public.handle_new_user();
@@ -161,7 +161,7 @@ create policy "Owners manage own verification files" on public.owner_verificatio
 create policy "Owners submit verification files" on public.owner_verifications for insert to authenticated with check (owner_id = (select auth.uid()));
 create policy "Approved vehicles are public" on public.vehicles for select to anon, authenticated using (approval_status='approved' and is_active or owner_id=(select auth.uid()));
 create policy "Owners create vehicles" on public.vehicles for insert to authenticated with check (owner_id=(select auth.uid()));
-create or replace function public.guard_vehicle_owner_updates() returns trigger language plpgsql security invoker set search_path = '' as $
+create or replace function public.guard_vehicle_owner_updates() returns trigger language plpgsql security invoker set search_path = '' as $fn$
 begin
   if (select auth.uid()) is not null and old.owner_id = (select auth.uid()) then
     if new.owner_id is distinct from old.owner_id or new.approval_status is distinct from old.approval_status then
@@ -169,7 +169,7 @@ begin
     end if;
   end if;
   return new;
-end; $;
+end; $fn$;
 create trigger guard_vehicle_owner_updates before update on public.vehicles for each row execute function public.guard_vehicle_owner_updates();
 create policy "Owners update own vehicle details" on public.vehicles for update to authenticated using (owner_id=(select auth.uid())) with check (owner_id=(select auth.uid()));
 create policy "Owners delete own pending vehicles" on public.vehicles for delete to authenticated using (owner_id=(select auth.uid()) and approval_status='pending');
@@ -177,7 +177,34 @@ create policy "Vehicle images visible for public listings or owner" on public.ve
 create policy "Owners manage images for own vehicles" on public.vehicle_images for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
 create policy "Vehicle availability visible to all" on public.vehicle_unavailability for select to anon, authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and ((v.approval_status='approved' and v.is_active) or v.owner_id=(select auth.uid()))));
 create policy "Owners manage own vehicle availability" on public.vehicle_unavailability for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
-create policy "Customers create bookings for approved vehicles" on public.bookings for insert to authenticated with check (customer_id=(select auth.uid()) and exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=owner_id and v.approval_status='approved' and v.is_active));
+create or replace function public.request_vehicle_booking(
+  p_vehicle_id uuid, p_pickup_at timestamptz, p_return_at timestamptz,
+  p_driving_option text, p_handover_option text, p_payment_method public.payment_method,
+  p_refundable_deposit numeric default 0
+) returns uuid language plpgsql security invoker set search_path = '' as $fn$
+declare v public.vehicles%rowtype; booking_id uuid; days_count integer; base_rate numeric(12,2); rental numeric(12,2); delivery numeric(12,2);
+begin
+  if (select auth.uid()) is null then raise exception 'Authentication required'; end if;
+  if p_return_at <= p_pickup_at or p_pickup_at <= now() then raise exception 'Invalid booking dates'; end if;
+  if p_driving_option not in ('self_drive','with_driver') or p_handover_option not in ('customer_pickup','owner_delivery') then raise exception 'Invalid booking option'; end if;
+  select * into v from public.vehicles where id=p_vehicle_id and approval_status='approved' and is_active for update;
+  if not found then raise exception 'Vehicle is not available'; end if;
+  if v.owner_id=(select auth.uid()) then raise exception 'You cannot book your own vehicle'; end if;
+  if v.driving_option::text not in (p_driving_option,'both') then raise exception 'Selected driving option is not offered'; end if;
+  if p_handover_option='owner_delivery' and not v.delivery_available then raise exception 'Delivery is not offered'; end if;
+  if exists(select 1 from public.vehicle_unavailability u where u.vehicle_id=v.id and u.starts_at < p_return_at and u.ends_at > p_pickup_at) then raise exception 'Vehicle is unavailable for these dates'; end if;
+  if exists(select 1 from public.bookings b where b.vehicle_id=v.id and b.status in ('pending_owner','payment_pending','confirmed','ongoing') and b.pickup_at < p_return_at and b.return_at > p_pickup_at) then raise exception 'Vehicle has an overlapping booking'; end if;
+  days_count := greatest(1,ceil(extract(epoch from (p_return_at-p_pickup_at))/86400)::integer);
+  base_rate := case when p_driving_option='with_driver' and v.with_driver_daily_rate is not null then v.with_driver_daily_rate else v.daily_rate end;
+  if p_driving_option='with_driver' and v.with_driver_daily_rate is null then raise exception 'Owner has not set a with-driver rate'; end if;
+  rental := base_rate*days_count;
+  delivery := case when p_handover_option='owner_delivery' then v.delivery_fee else 0 end;
+  insert into public.bookings(vehicle_id,customer_id,owner_id,driving_option,handover_option,pickup_at,return_at,rental_subtotal,delivery_fee,refundable_deposit,status,payment_method)
+  values(v.id,(select auth.uid()),v.owner_id,p_driving_option,p_handover_option,p_pickup_at,p_return_at,rental,delivery,greatest(0,p_refundable_deposit),'pending_owner',p_payment_method) returning id into booking_id;
+  return booking_id;
+end; $fn$;
+revoke insert, update on public.bookings from authenticated;
+grant execute on function public.request_vehicle_booking(uuid,timestamptz,timestamptz,text,text,public.payment_method,numeric) to authenticated;
 create policy "Booking parties can view bookings" on public.bookings for select to authenticated using (customer_id=(select auth.uid()) or owner_id=(select auth.uid()));
 create policy "Booking parties can view payments" on public.payments for select to authenticated using (exists(select 1 from public.bookings b where b.id=booking_id and (b.customer_id=(select auth.uid()) or b.owner_id=(select auth.uid()))));
 create policy "Customers can view reviews" on public.reviews for select to anon, authenticated using (true);
