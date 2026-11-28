@@ -1,0 +1,3 @@
+import Link from "next/link";
+import { AuthForm } from "@/components/auth-form";
+export default function LoginPage(){return <main className="auth-shell"><div className="auth-visual"><div className="eyebrow light"><span/> WELCOME BACK</div><h1>Your next journey<br/><em>starts here.</em></h1><p>Sign in to manage bookings, discover rides and keep your travel plans moving.</p></div><section className="auth-card"><Link className="auth-back" href="/">← Back to EasyGo</Link><div className="eyebrow"><span/> YOUR ACCOUNT</div><h2>Welcome back</h2><p className="auth-intro">Log in to continue to EasyGo Rentals.</p><AuthForm mode="login"/></section></main>}
