@@ -1,0 +1,177 @@
+-- EasyGo Rentals: initial marketplace schema
+-- Apply only to the dedicated EasyGo Supabase project after access is verified.
+create extension if not exists pgcrypto;
+create extension if not exists postgis with schema extensions;
+
+create type public.app_role as enum ('customer', 'owner', 'admin');
+create type public.vehicle_category as enum ('car', 'suv_jeep', 'van', 'bus');
+create type public.driving_option as enum ('self_drive', 'with_driver', 'both');
+create type public.booking_status as enum ('pending_owner', 'payment_pending', 'confirmed', 'ongoing', 'completed', 'rejected', 'cancelled', 'disputed');
+create type public.payment_method as enum ('online', 'cash');
+create type public.payment_status as enum ('pending', 'paid', 'failed', 'refunded', 'partially_refunded');
+
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  full_name text,
+  phone text,
+  avatar_path text,
+  preferred_language text not null default 'en' check (preferred_language in ('en','si')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create table public.user_roles (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  role public.app_role not null,
+  created_at timestamptz not null default now(),
+  primary key (user_id, role)
+);
+create table public.owner_verifications (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  document_type text not null check (document_type in ('identity','address','driving_license','business')),
+  storage_path text not null,
+  status text not null default 'pending' check (status in ('pending','approved','rejected')),
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create table public.vehicles (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete restrict,
+  category public.vehicle_category not null,
+  make text not null,
+  model text not null,
+  year smallint check (year between 1950 and 2100),
+  registration_number text,
+  seats smallint not null check (seats between 1 and 100),
+  transmission text check (transmission in ('automatic','manual')),
+  fuel_type text,
+  driving_option public.driving_option not null default 'both',
+  daily_rate numeric(12,2) not null check (daily_rate > 0),
+  with_driver_daily_rate numeric(12,2) check (with_driver_daily_rate is null or with_driver_daily_rate > 0),
+  instant_booking boolean not null default false,
+  delivery_available boolean not null default false,
+  delivery_fee numeric(12,2) not null default 0 check (delivery_fee >= 0),
+  public_location geography(point,4326),
+  location_label text,
+  description text,
+  approval_status text not null default 'pending' check (approval_status in ('pending','approved','rejected','suspended')),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index vehicles_location_gix on public.vehicles using gist(public_location);
+create index vehicles_search_idx on public.vehicles(category, approval_status, is_active, daily_rate);
+create table public.vehicle_images (
+  id uuid primary key default gen_random_uuid(),
+  vehicle_id uuid not null references public.vehicles(id) on delete cascade,
+  storage_path text not null,
+  sort_order smallint not null default 0,
+  created_at timestamptz not null default now(),
+  unique(vehicle_id, storage_path)
+);
+create table public.vehicle_unavailability (
+  id uuid primary key default gen_random_uuid(),
+  vehicle_id uuid not null references public.vehicles(id) on delete cascade,
+  starts_at timestamptz not null,
+  ends_at timestamptz not null,
+  reason text,
+  check (ends_at > starts_at)
+);
+create index vehicle_unavailability_range_idx on public.vehicle_unavailability(vehicle_id, starts_at, ends_at);
+create table public.bookings (
+  id uuid primary key default gen_random_uuid(),
+  booking_code text unique not null default upper(substr(encode(gen_random_bytes(8),'hex'),1,10)),
+  vehicle_id uuid not null references public.vehicles(id) on delete restrict,
+  customer_id uuid not null references auth.users(id) on delete restrict,
+  owner_id uuid not null references auth.users(id) on delete restrict,
+  driving_option text not null check (driving_option in ('self_drive','with_driver')),
+  handover_option text not null check (handover_option in ('customer_pickup','owner_delivery')),
+  pickup_at timestamptz not null,
+  return_at timestamptz not null,
+  pickup_location_label text,
+  rental_subtotal numeric(12,2) not null check (rental_subtotal > 0),
+  delivery_fee numeric(12,2) not null default 0 check (delivery_fee >= 0),
+  refundable_deposit numeric(12,2) not null default 0 check (refundable_deposit >= 0),
+  commission_rate numeric(5,4) not null default 0.15 check (commission_rate between 0 and 1),
+  commission_amount numeric(12,2) generated always as (round(rental_subtotal * commission_rate, 2)) stored,
+  total_amount numeric(12,2) generated always as (rental_subtotal + delivery_fee + refundable_deposit) stored,
+  status public.booking_status not null default 'pending_owner',
+  payment_method public.payment_method,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (return_at > pickup_at),
+  check (customer_id <> owner_id)
+);
+create index bookings_customer_idx on public.bookings(customer_id, created_at desc);
+create index bookings_owner_idx on public.bookings(owner_id, created_at desc);
+create index bookings_vehicle_dates_idx on public.bookings(vehicle_id, pickup_at, return_at);
+create table public.payments (
+  id uuid primary key default gen_random_uuid(),
+  booking_id uuid not null references public.bookings(id) on delete restrict,
+  amount numeric(12,2) not null check (amount > 0),
+  method public.payment_method not null,
+  status public.payment_status not null default 'pending',
+  gateway_name text,
+  gateway_reference text,
+  paid_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create table public.reviews (
+  id uuid primary key default gen_random_uuid(),
+  booking_id uuid not null unique references public.bookings(id) on delete cascade,
+  reviewer_id uuid not null references auth.users(id) on delete cascade,
+  vehicle_id uuid not null references public.vehicles(id) on delete cascade,
+  rating smallint not null check (rating between 1 and 5),
+  comment text,
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.handle_new_user() returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+  insert into public.profiles(id, full_name) values (new.id, nullif(new.raw_user_meta_data->>'full_name','')) on conflict (id) do nothing;
+  insert into public.user_roles(user_id, role) values (new.id, 'customer') on conflict do nothing;
+  return new;
+end; $$;
+create trigger on_auth_user_created after insert on auth.users for each row execute procedure public.handle_new_user();
+
+create or replace function public.find_nearby_vehicles(lat double precision, lng double precision, radius_m integer default 25000)
+returns table(vehicle_id uuid, distance_m double precision)
+language sql stable security invoker set search_path = '' as $$
+  select v.id, extensions.st_distance(v.public_location, extensions.st_setsrid(extensions.st_makepoint(lng,lat),4326)::extensions.geography) as distance_m
+  from public.vehicles v
+  where v.is_active and v.approval_status='approved' and v.public_location is not null
+    and extensions.st_dwithin(v.public_location, extensions.st_setsrid(extensions.st_makepoint(lng,lat),4326)::extensions.geography, greatest(1000, least(radius_m,100000)))
+  order by v.public_location <-> extensions.st_setsrid(extensions.st_makepoint(lng,lat),4326)::extensions.geography;
+$$;
+
+alter table public.profiles enable row level security;
+alter table public.user_roles enable row level security;
+alter table public.owner_verifications enable row level security;
+alter table public.vehicles enable row level security;
+alter table public.vehicle_images enable row level security;
+alter table public.vehicle_unavailability enable row level security;
+alter table public.bookings enable row level security;
+alter table public.payments enable row level security;
+alter table public.reviews enable row level security;
+
+create policy "Profiles are visible to their owner" on public.profiles for select to authenticated using (id = (select auth.uid()));
+create policy "Users update own profile" on public.profiles for update to authenticated using (id = (select auth.uid())) with check (id = (select auth.uid()));
+create policy "Users can view own roles" on public.user_roles for select to authenticated using (user_id = (select auth.uid()));
+create policy "Owners manage own verification files" on public.owner_verifications for select to authenticated using (owner_id = (select auth.uid()));
+create policy "Owners submit verification files" on public.owner_verifications for insert to authenticated with check (owner_id = (select auth.uid()));
+create policy "Approved vehicles are public" on public.vehicles for select to anon, authenticated using (approval_status='approved' and is_active or owner_id=(select auth.uid()));
+create policy "Owners create vehicles" on public.vehicles for insert to authenticated with check (owner_id=(select auth.uid()));
+create policy "Owners update own vehicles" on public.vehicles for update to authenticated using (owner_id=(select auth.uid())) with check (owner_id=(select auth.uid()));
+create policy "Owners delete own pending vehicles" on public.vehicles for delete to authenticated using (owner_id=(select auth.uid()) and approval_status='pending');
+create policy "Vehicle images visible for public listings or owner" on public.vehicle_images for select to anon, authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and ((v.approval_status='approved' and v.is_active) or v.owner_id=(select auth.uid()))));
+create policy "Owners manage images for own vehicles" on public.vehicle_images for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
+create policy "Vehicle availability visible to all" on public.vehicle_unavailability for select to anon, authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and ((v.approval_status='approved' and v.is_active) or v.owner_id=(select auth.uid()))));
+create policy "Owners manage own vehicle availability" on public.vehicle_unavailability for all to authenticated using (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid()))) with check (exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=(select auth.uid())));
+create policy "Customers create bookings for approved vehicles" on public.bookings for insert to authenticated with check (customer_id=(select auth.uid()) and exists(select 1 from public.vehicles v where v.id=vehicle_id and v.owner_id=owner_id and v.approval_status='approved' and v.is_active));
+create policy "Booking parties can view bookings" on public.bookings for select to authenticated using (customer_id=(select auth.uid()) or owner_id=(select auth.uid()));
+create policy "Booking parties can update bookings" on public.bookings for update to authenticated using (customer_id=(select auth.uid()) or owner_id=(select auth.uid())) with check (customer_id=(select auth.uid()) or owner_id=(select auth.uid()));
+create policy "Booking parties can view payments" on public.payments for select to authenticated using (exists(select 1 from public.bookings b where b.id=booking_id and (b.customer_id=(select auth.uid()) or b.owner_id=(select auth.uid()))));
+create policy "Customers can view reviews" on public.reviews for select to anon, authenticated using (true);
+create policy "Customers review own completed bookings" on public.reviews for insert to authenticated with check (reviewer_id=(select auth.uid()) and exists(select 1 from public.bookings b where b.id=booking_id and b.customer_id=(select auth.uid()) and b.vehicle_id=vehicle_id and b.status='completed'));
+
+-- Note: admin operations and payment status changes must be performed through trusted server-side functions.
